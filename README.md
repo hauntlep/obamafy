@@ -6,7 +6,8 @@ This uses the algorithm from [obamify](https://github.com/Spu7Nix/obamify) by Sp
 ## Use
 1. **Set target face**: pick the face you want to turn photos into (e.g. a portrait of Obama) from your gallery. It is remembered.
 2. **Take photo** (or **From gallery**). Faces are auto-detected and cropped so the eyes line up.
-3. Watch the pixels swap and then fly into place. **Replay** re-runs the animation. **Save** writes a PNG to Pictures/Obamify.
+3. Watch the pixels swap, then fly into place. Use play/pause and the scrub bar to preview. Pick an animation **style** (Smooth, Scatter, Wave, Swirl, Explode, Bounce, Rain), a **direction** (photo→face, face→photo, boomerang), the morph duration and the pause at each end.
+4. **Export GIF** with your chosen size and frame rate. It saves to Pictures/Obamify, and **Share GIF** sends it anywhere. **Save final image** saves a PNG.
 
 Sliders: *Resolution* (64–192; 128 takes roughly 10–30 s on a phone) and *Proximity importance* (obamify default 13; higher means more subtle).
 
