@@ -5,31 +5,33 @@ import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.ImageDecoder;
+import android.graphics.Rect;
 import android.graphics.Typeface;
-import android.graphics.drawable.BitmapDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
+import android.os.HandlerThread;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.AdapterView;
-import android.widget.ArrayAdapter;
-import android.widget.Button;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.SeekBar;
-import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
@@ -41,46 +43,84 @@ import java.io.OutputStream;
 public class MainActivity extends Activity {
 
     private static final int REQ_CAMERA = 1, REQ_PICK_PHOTO = 2, REQ_PICK_TARGET = 3;
-    private static final int CANVAS = 384;          // preview render size in pixels
-    private static final int TARGET_STORE_SIDE = 256;
-    private static final int[] GIF_SIZES = {256, 384, 512, 640};
-    private static final int[] GIF_FPS = {10, 15, 20, 25, 30};
+    private static final int PREVIEW_MAX = 720;      // preview render size (long edge, pixels)
+    private static final int MAX_PHOTO = 3072;       // photos are used at their own size up to this
+    private static final int TARGET_STORE_SIDE = 512;
+    private static final int[] GIF_SIZES = {320, 480, 640, 800, 1080};
+    private static final int[] GIF_DELAYS = {10, 5, 4, 3, 2};      // 1/100 s per frame, always even
+    private static final String[] GIF_FPS_LABELS = {"10 fps", "20 fps", "25 fps", "33 fps", "50 fps"};
+    private static final String[] LOOKS = {"Pixel art", "Full detail"};
+    private static final String[] FRAMINGS = {"Face close-up", "Whole photo"};
+    private static final int ACCENT = 0xFFFF7A45;
+    private static final int CARD = 0xFF1C1C24;
+    private static final int BG = 0xFF121217;
 
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private ImageView display, targetThumb;
+    private HandlerThread renderThread;
+    private Handler render;
+
+    private FrameView display;
+    private ImageView targetThumb;
     private TextView status, resLabel, proxLabel, speedLabel, holdLabel, gifInfo;
     private ProgressBar progress;
-    private Button btnPlay, btnSave, btnGif, btnShare;
+    private TextView btnPlay, btnSave, btnGif, btnShare, btnRedo;
     private SeekBar resBar, proxBar, speedBar, holdBar, scrubBar;
-    private Spinner styleSpin, modeSpin, sizeSpin, fpsSpin;
-    private final View[] needsResult = new View[5];
+    private Chips lookChips, styleChips, modeChips, sizeChips, fpsChips, framingChips;
 
     private Bitmap target;
+    private volatile Bitmap lastPhoto;
     private Uri pendingCameraUri, lastGif;
     private volatile int jobId = 0;
-    private volatile boolean exporting = false;
+    private volatile boolean busy = false, exporting = false, destroyed = false;
 
-    // last result
-    private int[] resultSrc, resultAssign;
-    private int resultSide;
-    private MorphRenderer renderer;
+    /** Everything about the finished morph. */
+    private static final class Result {
+        int gw, gh;
+        int[] src, assign;
+        Bitmap crop;               // the photo crop at its own resolution
+        MorphRenderer renderer;
+    }
+
+    /** What the preview draws with. Built on the render thread. */
+    private static final class Preview {
+        Result res;
+        MorphRenderer.Texture tex;
+        int[] buf;
+        Bitmap bmp;
+        MorphRenderer.Scratch scratch;
+        boolean smooth;
+    }
+
+    private Result result;
+    private Preview preview;
+    private Bitmap gridBmp;
 
     // preview player
     private final MorphRenderer.Settings settings = new MorphRenderer.Settings();
     private TimeAnimator player;
     private float playhead = 0f;          // seconds within the cycle
-    private int[] frame;
-    private Bitmap frameBmp;
-    private boolean scrubbing = false;
+    private boolean scrubbing = false, frameBusy = false, frameWanted = false;
 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        renderThread = new HandlerThread("preview");
+        renderThread.start();
+        render = new Handler(renderThread.getLooper());
+        getWindow().setStatusBarColor(BG);
+        getWindow().setNavigationBarColor(BG);
         buildUi();
-        File f = targetFile();
-        if (f.exists()) target = BitmapFactory.decodeFile(f.getAbsolutePath());
-        targetThumb.setImageBitmap(target);
+        loadPrefs();
         if (b != null && b.getString("cam") != null) pendingCameraUri = Uri.parse(b.getString("cam"));
+        worker("target", () -> {
+            File f = targetFile();
+            Bitmap t = f.exists() ? BitmapFactory.decodeFile(f.getAbsolutePath()) : null;
+            ui.post(() -> {
+                if (target == null) target = t;
+                targetThumb.setImageBitmap(target);
+                if (target != null && result == null && !busy) status.setText("Take a photo or pick one from your gallery.");
+            });
+        });
     }
 
     @Override
@@ -93,6 +133,16 @@ public class MainActivity extends Activity {
     protected void onPause() {
         super.onPause();
         pausePlayer();
+        savePrefs();
+    }
+
+    @Override
+    protected void onDestroy() {
+        super.onDestroy();
+        destroyed = true;
+        jobId++;
+        pausePlayer();
+        renderThread.quitSafely();
     }
 
     // ---------- UI ----------
@@ -101,183 +151,219 @@ public class MainActivity extends Activity {
         int pad = dp(16);
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(pad, pad, pad, pad);
-        root.setBackgroundColor(Color.rgb(18, 18, 22));
+        root.setPadding(pad, pad, pad, dp(32));
+        root.setBackgroundColor(BG);
 
+        // header: title + target face
+        LinearLayout head = new LinearLayout(this);
+        head.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = text("Obamify Cam", 26);
-        title.setTypeface(title.getTypeface(), Typeface.BOLD);
-        root.addView(title);
-
-        LinearLayout targetRow = new LinearLayout(this);
-        targetRow.setGravity(Gravity.CENTER_VERTICAL);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        head.addView(title, weight());
+        LinearLayout tcol = new LinearLayout(this);
+        tcol.setOrientation(LinearLayout.VERTICAL);
+        tcol.setGravity(Gravity.CENTER_HORIZONTAL);
         targetThumb = new ImageView(this);
         targetThumb.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        targetThumb.setBackgroundColor(Color.DKGRAY);
-        targetRow.addView(targetThumb, new LinearLayout.LayoutParams(dp(56), dp(56)));
-        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        tlp.leftMargin = dp(12);
-        targetRow.addView(button("Set target face", v -> pick(REQ_PICK_TARGET)), tlp);
-        root.addView(targetRow, margins(dp(12)));
+        targetThumb.setBackground(round(0xFF2A2A34, 28, 0));
+        targetThumb.setClipToOutline(true);
+        targetThumb.setOnClickListener(v -> pick(REQ_PICK_TARGET));
+        tcol.addView(targetThumb, new LinearLayout.LayoutParams(dp(56), dp(56)));
+        TextView tl = text("Target face", 11);
+        tl.setAlpha(0.6f);
+        tcol.addView(tl);
+        head.addView(tcol);
+        root.addView(head);
 
         LinearLayout row1 = new LinearLayout(this);
-        row1.addView(button("Take photo", v -> takePhoto()), weight());
-        row1.addView(button("From gallery", v -> pick(REQ_PICK_PHOTO)), weight());
-        root.addView(row1, margins(dp(8)));
+        row1.addView(button("Take photo", true, v -> takePhoto()), weightGap());
+        row1.addView(button("From gallery", false, v -> pick(REQ_PICK_PHOTO)), weightGap());
+        btnRedo = button("Redo", false, v -> redo());
+        row1.addView(btnRedo, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        root.addView(row1, margins(dp(12)));
 
         // --- preview ---
-        display = new ImageView(this);
-        display.setBackgroundColor(Color.BLACK);
-        display.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        int screen = getResources().getDisplayMetrics().widthPixels - 2 * pad;
-        root.addView(display, new LinearLayout.LayoutParams(screen, screen));
+        display = new FrameView(this);
+        root.addView(display, margins(dp(12)));
 
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(1000);
-        root.addView(progress, margins(dp(8)));
+        progress.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        root.addView(progress, margins(dp(6)));
 
-        status = text("Pick a target face, then take a photo.", 15);
+        status = text("Tap the circle at the top right to pick a target face.", 14);
+        status.setAlpha(0.85f);
         root.addView(status);
 
         LinearLayout playRow = new LinearLayout(this);
         playRow.setGravity(Gravity.CENTER_VERTICAL);
-        btnPlay = button("▶", v -> { if (player != null && player.isStarted()) pausePlayer(); else startPlayer(); });
-        playRow.addView(btnPlay, new LinearLayout.LayoutParams(dp(64), ViewGroup.LayoutParams.WRAP_CONTENT));
-        scrubBar = new SeekBar(this);
-        scrubBar.setMax(1000);
+        btnPlay = button("▶", false, v -> { if (player != null) pausePlayer(); else startPlayer(); });
+        playRow.addView(btnPlay, new LinearLayout.LayoutParams(dp(56), ViewGroup.LayoutParams.WRAP_CONTENT));
+        scrubBar = seek(1000, 0);
         scrubBar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             public void onProgressChanged(SeekBar s, int p, boolean user) {
-                if (user) { playhead = p / 1000f * settings.cycleSec(); drawFrame(); }
+                if (user) { playhead = p / 1000f * settings.cycleSec(); requestFrame(); }
             }
             public void onStartTrackingTouch(SeekBar s) { scrubbing = true; }
             public void onStopTrackingTouch(SeekBar s) { scrubbing = false; }
         });
         playRow.addView(scrubBar, weight());
         root.addView(playRow, margins(dp(4)));
-        needsResult[0] = btnPlay;
-        needsResult[1] = scrubBar;
 
-        // --- animation settings ---
-        root.addView(header("Animation"));
-        root.addView(text("Style", 14));
-        styleSpin = spinner(MorphRenderer.STYLES, settings.style);
-        root.addView(styleSpin);
-        root.addView(text("Direction", 14), margins(dp(8)));
-        modeSpin = spinner(MorphRenderer.MODES, settings.mode);
-        root.addView(modeSpin);
-
-        speedLabel = text("", 14);
-        root.addView(speedLabel, margins(dp(8)));
-        speedBar = new SeekBar(this);
-        speedBar.setMax(30);            // 0.5 s .. 8 s in 0.25 s steps
-        speedBar.setProgress(10);       // 3 s
+        // --- animation ---
+        LinearLayout anim = card(root, "Animation");
+        anim.addView(label("Look"));
+        lookChips = new Chips(LOOKS, 0, i -> rebuildPreview());
+        anim.addView(lookChips.view);
+        anim.addView(label("Style"));
+        styleChips = new Chips(MorphRenderer.STYLES, settings.style, i -> onAnimSettingsChanged());
+        anim.addView(styleChips.view);
+        anim.addView(label("Direction"));
+        modeChips = new Chips(MorphRenderer.MODES, settings.mode, i -> onAnimSettingsChanged());
+        anim.addView(modeChips.view);
+        speedLabel = label("");
+        anim.addView(speedLabel);
+        speedBar = seek(30, 10);         // 0.5 s .. 8 s in 0.25 s steps; 3 s
         speedBar.setOnSeekBarChangeListener(simple(this::onAnimSettingsChanged));
-        root.addView(speedBar);
-
-        holdLabel = text("", 14);
-        root.addView(holdLabel);
-        holdBar = new SeekBar(this);
-        holdBar.setMax(12);             // 0 .. 3 s in 0.25 s steps
-        holdBar.setProgress(4);         // 1 s
+        anim.addView(speedBar);
+        holdLabel = label("");
+        anim.addView(holdLabel);
+        holdBar = seek(12, 4);           // 0 .. 3 s in 0.25 s steps; 1 s
         holdBar.setOnSeekBarChangeListener(simple(this::onAnimSettingsChanged));
-        root.addView(holdBar);
+        anim.addView(holdBar);
 
-        // --- gif ---
-        root.addView(header("GIF export"));
-        LinearLayout gifRow = new LinearLayout(this);
-        LinearLayout sizeCol = new LinearLayout(this);
-        sizeCol.setOrientation(LinearLayout.VERTICAL);
-        sizeCol.addView(text("Size", 14));
+        // --- export ---
+        LinearLayout exp = card(root, "Save and share");
+        exp.addView(label("GIF size (long edge)"));
         String[] sizes = new String[GIF_SIZES.length];
         for (int i = 0; i < sizes.length; i++) sizes[i] = GIF_SIZES[i] + " px";
-        sizeSpin = spinner(sizes, 1);
-        sizeCol.addView(sizeSpin);
-        gifRow.addView(sizeCol, weight());
-        LinearLayout fpsCol = new LinearLayout(this);
-        fpsCol.setOrientation(LinearLayout.VERTICAL);
-        fpsCol.addView(text("Frame rate", 14));
-        String[] fps = new String[GIF_FPS.length];
-        for (int i = 0; i < fps.length; i++) fps[i] = GIF_FPS[i] + " fps";
-        fpsSpin = spinner(fps, 1);
-        fpsCol.addView(fpsSpin);
-        gifRow.addView(fpsCol, weight());
-        root.addView(gifRow);
+        sizeChips = new Chips(sizes, 2, i -> updateLabels());
+        exp.addView(sizeChips.view);
+        exp.addView(label("Frame rate"));
+        fpsChips = new Chips(GIF_FPS_LABELS, 2, i -> updateLabels());
+        exp.addView(fpsChips.view);
         gifInfo = text("", 13);
-        gifInfo.setAlpha(0.7f);
-        root.addView(gifInfo, margins(dp(4)));
-
+        gifInfo.setAlpha(0.6f);
+        exp.addView(gifInfo, margins(dp(6)));
         LinearLayout gifBtns = new LinearLayout(this);
-        btnGif = button("Export GIF", v -> exportGif());
-        btnShare = button("Share GIF", v -> shareGif());
-        btnShare.setEnabled(false);
-        gifBtns.addView(btnGif, weight());
-        gifBtns.addView(btnShare, weight());
-        root.addView(gifBtns, margins(dp(4)));
-        btnSave = button("Save final image (PNG)", v -> savePng());
-        root.addView(btnSave);
-        needsResult[2] = btnGif;
-        needsResult[3] = btnSave;
-        needsResult[4] = scrubBar;
+        btnGif = button("Export GIF", true, v -> exportGif());
+        btnShare = button("Share GIF", false, v -> shareGif());
+        gifBtns.addView(btnGif, weightGap());
+        gifBtns.addView(btnShare, weightGap());
+        exp.addView(gifBtns, margins(dp(10)));
+        btnSave = button("Save final picture (full resolution PNG)", false, v -> savePng());
+        exp.addView(btnSave, margins(dp(8)));
 
         // --- generation ---
-        root.addView(header("Obamify settings (apply to next photo)"));
-        resLabel = text("", 14);
-        root.addView(resLabel);
-        resBar = new SeekBar(this);
-        resBar.setMax(4); // 64, 96, 128, 160, 192
-        resBar.setProgress(2);
+        LinearLayout gen = card(root, "Obamify settings (used for the next photo, or Redo)");
+        gen.addView(label("Framing"));
+        framingChips = new Chips(FRAMINGS, 0, i -> updateLabels());
+        gen.addView(framingChips.view);
+        resLabel = label("");
+        gen.addView(resLabel);
+        resBar = seek(8, 2); // 64 .. 320 in steps of 32; 128
         resBar.setOnSeekBarChangeListener(simple(this::updateLabels));
-        root.addView(resBar);
-        proxLabel = text("", 14);
-        root.addView(proxLabel);
-        proxBar = new SeekBar(this);
-        proxBar.setMax(49);
-        proxBar.setProgress(12); // 13 = obamify default
+        gen.addView(resBar);
+        proxLabel = label("");
+        gen.addView(proxLabel);
+        proxBar = seek(49, 12); // 13 = obamify default
         proxBar.setOnSeekBarChangeListener(simple(this::updateLabels));
-        root.addView(proxBar);
+        gen.addView(proxBar);
 
         TextView credit = text("Algorithm ported from github.com/Spu7Nix/obamify (MIT)", 12);
-        credit.setAlpha(0.6f);
-        root.addView(credit, margins(dp(16)));
+        credit.setAlpha(0.45f);
+        root.addView(credit, margins(dp(18)));
 
         ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        sv.setOverScrollMode(View.OVER_SCROLL_NEVER);
         sv.addView(root);
+        // Draw behind the system bars (Android 15 always does), keeping content clear of them.
+        sv.setOnApplyWindowInsetsListener((v, insets) -> {
+            root.setPadding(pad, pad + insets.getSystemWindowInsetTop(), pad, dp(32) + insets.getSystemWindowInsetBottom());
+            return insets;
+        });
         setContentView(sv);
         setResultControls(false);
+        enable(btnShare, false);
+        enable(btnRedo, false);
         onAnimSettingsChanged();
     }
 
     private void onAnimSettingsChanged() {
-        if (speedBar == null || holdBar == null || styleSpin == null || modeSpin == null) return;
+        if (speedBar == null || holdBar == null || styleChips == null || modeChips == null) return;
         float oldCycle = settings.cycleSec();
         float frac = oldCycle > 0 ? playhead / oldCycle : 0;
-        settings.style = styleSpin.getSelectedItemPosition();
-        settings.mode = modeSpin.getSelectedItemPosition();
+        settings.style = styleChips.selected;
+        settings.mode = modeChips.selected;
         settings.morphSec = 0.5f + speedBar.getProgress() * 0.25f;
         settings.holdSec = holdBar.getProgress() * 0.25f;
         playhead = frac * settings.cycleSec();
         updateLabels();
-        if (renderer != null && (player == null || !player.isStarted())) drawFrame();
+        if (player == null) requestFrame();
     }
 
     private void updateLabels() {
-        if (resLabel == null || speedLabel == null || gifInfo == null || proxLabel == null) return;
-        resLabel.setText("Resolution: " + side() + " × " + side() + "  (higher = sharper, slower)");
+        if (resLabel == null || speedLabel == null || gifInfo == null || proxLabel == null
+                || sizeChips == null || fpsChips == null || framingChips == null) return;
+        int c = cells();
+        resLabel.setText(String.format("Grid: %d × %d  (%,d pixels move; higher is sharper and slower)", c, c, c * c));
         proxLabel.setText("Proximity importance: " + prox() + "  (higher = more subtle)");
         speedLabel.setText(String.format("Morph duration: %.2f s", settings.morphSec));
-        holdLabel.setText(String.format("Pause at ends: %.2f s", settings.holdSec));
-        if (sizeSpin != null && fpsSpin != null) {
-            int fps = GIF_FPS[fpsSpin.getSelectedItemPosition()];
-            gifInfo.setText(String.format("GIF length %.1f s, %d frames, loops forever",
-                    settings.cycleSec(), Math.round(settings.cycleSec() * fps)));
+        holdLabel.setText(String.format("Pause at each end: %.2f s", settings.holdSec));
+        int delay = GIF_DELAYS[fpsChips.selected];
+        int frames = Math.max(1, Math.round(settings.cycleSec() * 100f / delay));
+        String size = "";
+        if (result != null) {
+            int[] sz = gifSize(result);
+            size = sz[0] + " × " + sz[1] + ", ";
         }
+        gifInfo.setText(String.format("%s%.1f s loop, %d frames, plays forever", size, settings.cycleSec(), frames));
     }
 
     private void setResultControls(boolean on) {
-        for (View v : needsResult) if (v != null) v.setEnabled(on);
+        enable(btnPlay, on);
+        enable(scrubBar, on);
+        enable(btnGif, on && !exporting);
+        enable(btnSave, on);
     }
 
-    private int side() { return 64 + 32 * resBar.getProgress(); }
+    private static void enable(View v, boolean on) {
+        if (v == null) return;
+        v.setEnabled(on);
+        v.setAlpha(on ? 1f : 0.4f);
+    }
+
+    private int cells() { return 64 + 32 * resBar.getProgress(); }
     private long prox() { return proxBar.getProgress() + 1; }
+    private boolean detailLook() { return lookChips.selected == 1; }
+
+    // ---------- settings memory ----------
+
+    private void loadPrefs() {
+        SharedPreferences p = getPreferences(MODE_PRIVATE);
+        styleChips.select(p.getInt("style", settings.style), false);
+        modeChips.select(p.getInt("mode", settings.mode), false);
+        lookChips.select(p.getInt("look", 0), false);
+        sizeChips.select(p.getInt("gifSize", 2), false);
+        fpsChips.select(p.getInt("gifFps", 2), false);
+        framingChips.select(p.getInt("framing", 0), false);
+        speedBar.setProgress(p.getInt("speed", speedBar.getProgress()));
+        holdBar.setProgress(p.getInt("hold", holdBar.getProgress()));
+        resBar.setProgress(p.getInt("grid", resBar.getProgress()));
+        proxBar.setProgress(p.getInt("prox", proxBar.getProgress()));
+        onAnimSettingsChanged();
+    }
+
+    private void savePrefs() {
+        getPreferences(MODE_PRIVATE).edit()
+                .putInt("style", styleChips.selected).putInt("mode", modeChips.selected)
+                .putInt("look", lookChips.selected).putInt("gifSize", sizeChips.selected)
+                .putInt("gifFps", fpsChips.selected).putInt("framing", framingChips.selected)
+                .putInt("speed", speedBar.getProgress()).putInt("hold", holdBar.getProgress())
+                .putInt("grid", resBar.getProgress()).putInt("prox", proxBar.getProgress())
+                .apply();
+    }
 
     // ---------- input ----------
 
@@ -289,7 +375,7 @@ public class MainActivity extends Activity {
     }
 
     private void takePhoto() {
-        if (target == null) { toast("Set a target face first"); return; }
+        if (target == null) { toast("Pick a target face first (top right)"); return; }
         ContentValues cv = new ContentValues();
         cv.put(MediaStore.Images.Media.DISPLAY_NAME, "obamify_src_" + System.currentTimeMillis() + ".jpg");
         cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
@@ -316,40 +402,63 @@ public class MainActivity extends Activity {
         super.onActivityResult(req, res, data);
         if (req == REQ_CAMERA) {
             if (res != RESULT_OK) { dropCameraUri(); return; }
-            Bitmap bmp = pendingCameraUri != null ? decode(pendingCameraUri) : null;
-            if (bmp == null && data != null && data.getExtras() != null) {
-                Object thumb = data.getExtras().get("data");
-                if (thumb instanceof Bitmap) bmp = (Bitmap) thumb;
+            Bitmap thumb = null;
+            if (data != null && data.getExtras() != null) {
+                Object o = data.getExtras().get("data");
+                if (o instanceof Bitmap) thumb = (Bitmap) o;
             }
+            Uri uri = pendingCameraUri;
             pendingCameraUri = null;
-            if (bmp == null) { toast("Couldn't read the photo"); return; }
-            startMorph(bmp);
+            startMorph(uri, thumb);
         } else if (res == RESULT_OK && data != null && data.getData() != null) {
-            Bitmap bmp = decode(data.getData());
-            if (bmp == null) { toast("Couldn't open that image"); return; }
-            if (req == REQ_PICK_TARGET) {
-                target = FaceCrop.squareAroundFace(bmp, TARGET_STORE_SIDE);
-                try (FileOutputStream os = new FileOutputStream(targetFile())) {
-                    target.compress(Bitmap.CompressFormat.PNG, 100, os);
-                } catch (Exception e) { toast("Couldn't store target"); }
-                targetThumb.setImageBitmap(target);
-                status.setText("Target set. Now take a photo!");
-            } else if (req == REQ_PICK_PHOTO) {
-                if (target == null) { toast("Set a target face first"); return; }
-                startMorph(bmp);
+            Uri uri = data.getData();
+            if (req == REQ_PICK_TARGET) setTarget(uri);
+            else if (req == REQ_PICK_PHOTO) {
+                if (target == null) { toast("Pick a target face first (top right)"); return; }
+                startMorph(uri, null);
             }
         }
     }
 
-    private Bitmap decode(Uri uri) {
+    private void setTarget(Uri uri) {
+        status.setText("Setting target face…");
+        worker("target", () -> {
+            Bitmap bmp = decode(uri, 2048);
+            Bitmap t = bmp == null ? null : FaceCrop.squareAroundFace(bmp, TARGET_STORE_SIDE);
+            if (t != null) {
+                try (FileOutputStream os = new FileOutputStream(targetFile())) {
+                    t.compress(Bitmap.CompressFormat.PNG, 100, os);
+                } catch (Exception ignored) { }
+            }
+            ui.post(() -> {
+                if (t == null) { toast("Couldn't open that image"); return; }
+                target = t;
+                targetThumb.setImageBitmap(t);
+                status.setText(result == null ? "Target set. Now take a photo!" : "Target set. Tap Redo to use it on the last photo.");
+            });
+        });
+    }
+
+    /** Decodes at the picture's own size, but no bigger than maxSide on the long edge. */
+    private Bitmap decode(Uri uri, int maxSide) {
         try {
             ImageDecoder.Source s = ImageDecoder.createSource(getContentResolver(), uri);
-            return ImageDecoder.decodeBitmap(s, (decoder, info, src) -> {
+            Bitmap b = ImageDecoder.decodeBitmap(s, (decoder, info, src) -> {
                 decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
-                int max = Math.max(info.getSize().getWidth(), info.getSize().getHeight());
-                decoder.setTargetSampleSize(Math.max(1, max / 1024));
+                int w = info.getSize().getWidth(), h = info.getSize().getHeight();
+                int m = Math.max(w, h);
+                if (m > maxSide) {
+                    float k = maxSide / (float) m;
+                    decoder.setTargetSize(Math.max(1, Math.round(w * k)), Math.max(1, Math.round(h * k)));
+                }
             });
-        } catch (Exception e) {
+            if (b.getConfig() != Bitmap.Config.ARGB_8888) {
+                Bitmap c = b.copy(Bitmap.Config.ARGB_8888, false);
+                b.recycle();
+                b = c;
+            }
+            return b;
+        } catch (Throwable e) {
             return null;
         }
     }
@@ -358,94 +467,166 @@ public class MainActivity extends Activity {
 
     // ---------- processing ----------
 
-    private void startMorph(Bitmap photo) {
+    private void redo() {
+        if (lastPhoto == null || busy) return;
+        startMorph(null, lastPhoto);
+    }
+
+    private void startMorph(Uri uri, Bitmap given) {
+        if (target == null) { toast("Pick a target face first (top right)"); return; }
         pausePlayer();
-        final int side = side();
-        final long prox = prox();
         final int myJob = ++jobId;
-
-        Bitmap srcBmp = FaceCrop.squareAroundFace(photo, side);
-        Bitmap tgtBmp = Bitmap.createScaledBitmap(target, side, side, true);
-        final int[] src = new int[side * side], tgt = new int[side * side];
-        srcBmp.getPixels(src, 0, side, 0, 0, side, side);
-        tgtBmp.getPixels(tgt, 0, side, 0, 0, side, side);
-
-        renderer = null;
+        final int cells = cells();
+        final long prox = prox();
+        final boolean whole = framingChips.selected == 1;
+        final Bitmap tgtBmp = target;
+        busy = true;
+        result = null;
+        preview = null;
         setResultControls(false);
-        btnShare.setEnabled(false);
-        status.setText("Obamifying…");
+        enable(btnShare, false);
+        enable(btnRedo, false);
+        status.setText("Opening photo…");
         progress.setProgress(0);
-        showPixels(src, side);
 
-        new Thread(() -> {
+        worker("obamify", () -> {
+            Bitmap photo = given;
+            if (uri != null) {
+                Bitmap full = decode(uri, MAX_PHOTO);
+                if (full != null) photo = full;
+            }
+            if (photo == null) {
+                ui.post(() -> { if (jobId == myJob) { busy = false; status.setText("Couldn't read that photo."); enable(btnRedo, lastPhoto != null); } });
+                return;
+            }
+            lastPhoto = photo;
+            if (jobId != myJob) return;
+
+            Rect crop = whole ? new Rect(0, 0, photo.getWidth(), photo.getHeight()) : FaceCrop.faceSquare(photo);
+            float aspect = crop.width() / (float) crop.height();
+            final int gw = Math.max(8, Math.round(cells * (float) Math.sqrt(aspect)));
+            final int gh = Math.max(8, Math.round(cells / (float) Math.sqrt(aspect)));
+            Bitmap native_ = (crop.width() == photo.getWidth() && crop.height() == photo.getHeight())
+                    ? photo : Bitmap.createBitmap(photo, crop.left, crop.top, crop.width(), crop.height());
+            final int[] src = Images.pixels(Images.scale(native_, new Rect(0, 0, crop.width(), crop.height()), gw, gh));
+            final int[] tgt = Images.pixels(Images.scale(tgtBmp,
+                    FaceCrop.cover(tgtBmp.getWidth(), tgtBmp.getHeight(), aspect), gw, gh));
+            final int[] shown = new int[gw * gh];
+            ui.post(() -> {
+                if (jobId != myJob) return;
+                display.setAspect(aspect);
+                gridBmp = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888);
+                showGrid(src);
+                status.setText("Obamifying…");
+            });
+
             final long t0 = SystemClock.elapsedRealtime();
             final long[] lastUi = {0};
-            int[] result = Morpher.run(src, tgt, side, prox, (p, assign) -> {
+            int[] assign = Morpher.run(src, tgt, gw, gh, prox, 0, (p, a) -> {
                 if (jobId != myJob) return false;
                 long now = SystemClock.elapsedRealtime();
-                if (now - lastUi[0] > 120 || p >= 1f) {
+                if (now - lastUi[0] > 100 || p >= 1f) {
                     lastUi[0] = now;
-                    final int[] img = Morpher.render(src, assign);
+                    final int[] img = Morpher.render(src, a);
                     ui.post(() -> {
                         if (jobId != myJob) return;
-                        progress.setProgress((int) (p * 1000));
-                        showPixels(img, side);
+                        progress.setProgress((int) (p * 1000), true);
+                        showGrid(img);
                     });
                 }
                 return true;
             });
-            if (result == null) return;
+            if (assign == null) return;
             final float secs = (SystemClock.elapsedRealtime() - t0) / 1000f;
+            Result r = new Result();
+            r.gw = gw; r.gh = gh; r.src = src; r.assign = assign; r.crop = native_;
+            r.renderer = new MorphRenderer(gw, gh, assign);
             ui.post(() -> {
                 if (jobId != myJob) return;
-                resultSrc = src; resultAssign = result; resultSide = side;
-                renderer = new MorphRenderer(side, src, result);
-                progress.setProgress(1000);
-                status.setText(String.format("Done in %.1fs. Every pixel is from your photo.", secs));
+                busy = false;
+                result = r;
+                progress.setProgress(1000, true);
+                status.setText(String.format("Done in %.1f s. All %,d pixels come from your photo.", secs, gw * gh));
                 setResultControls(true);
+                enable(btnRedo, true);
+                updateLabels();
                 playhead = 0;
+                rebuildPreview();
                 startPlayer();
             });
-        }, "obamify").start();
+        });
     }
 
-    private void showPixels(int[] px, int side) {
-        Bitmap b = Bitmap.createBitmap(px, side, side, Bitmap.Config.ARGB_8888);
-        BitmapDrawable d = new BitmapDrawable(getResources(), b);
-        d.setFilterBitmap(false);
-        display.setImageDrawable(d);
+    private void showGrid(int[] px) {
+        if (gridBmp == null || gridBmp.getWidth() * gridBmp.getHeight() != px.length) return;
+        gridBmp.setPixels(px, 0, gridBmp.getWidth(), 0, 0, gridBmp.getWidth(), gridBmp.getHeight());
+        display.show(gridBmp, false);
     }
 
     // ---------- preview player ----------
 
-    private void ensureFrame() {
-        if (frameBmp == null) {
-            frame = new int[CANVAS * CANVAS];
-            frameBmp = Bitmap.createBitmap(CANVAS, CANVAS, Bitmap.Config.ARGB_8888);
-        }
-        if (display.getDrawable() == null
-                || !(display.getDrawable() instanceof BitmapDrawable)
-                || ((BitmapDrawable) display.getDrawable()).getBitmap() != frameBmp) {
-            display.setImageBitmap(frameBmp);
-        }
+    /** Builds the preview texture off the UI thread, then shows the current frame. */
+    private void rebuildPreview() {
+        final Result r = result;
+        if (r == null) return;
+        final boolean detail = detailLook();
+        int view = display.getWidth() > 0 ? display.getWidth() : getResources().getDisplayMetrics().widthPixels;
+        final int longEdge = Math.max(Math.max(r.gw, r.gh), Math.min(PREVIEW_MAX, view));
+        render.post(() -> {
+            int[] sz = Images.fit(r.crop.getWidth(), r.crop.getHeight(), longEdge);
+            int w = Math.max(sz[0], r.gw), h = Math.max(sz[1], r.gh);
+            Preview p = new Preview();
+            p.res = r;
+            p.tex = detail
+                    ? r.renderer.photoTexture(Images.pixels(Images.scale(r.crop, new Rect(0, 0, r.crop.getWidth(), r.crop.getHeight()), w, h)), w, h)
+                    : r.renderer.flatTexture(r.src, w, h);
+            p.buf = new int[w * h];
+            p.bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+            p.scratch = r.renderer.newScratch();
+            p.smooth = detail;
+            ui.post(() -> {
+                if (result != r) return;
+                preview = p;
+                requestFrame();
+            });
+        });
     }
 
-    private void drawFrame() {
-        if (renderer == null) return;
-        ensureFrame();
-        renderer.renderArgb(settings.progressAt(playhead), settings.style, frame, CANVAS, Color.BLACK);
-        frameBmp.setPixels(frame, 0, CANVAS, 0, 0, CANVAS, CANVAS);
-        display.invalidate();
+    /** Asks for the frame at the playhead. Rendering happens on its own thread; frames are dropped if it falls behind. */
+    private void requestFrame() {
+        if (preview == null) return;
+        frameWanted = true;
+        if (!frameBusy) renderNext();
+    }
+
+    private void renderNext() {
+        final Preview p = preview;
+        if (p == null) { frameWanted = false; return; }
+        frameWanted = false;
+        frameBusy = true;
+        final float t = settings.progressAt(playhead);
+        final int style = settings.style;
+        render.post(() -> {
+            p.res.renderer.renderArgb(t, style, p.tex, p.buf, Color.BLACK, p.scratch);
+            ui.post(() -> {
+                frameBusy = false;
+                if (preview == p) {
+                    p.bmp.setPixels(p.buf, 0, p.tex.w, 0, 0, p.tex.w, p.tex.h);
+                    display.show(p.bmp, p.smooth);
+                }
+                if (frameWanted) renderNext();
+            });
+        });
         if (!scrubbing) scrubBar.setProgress((int) (playhead / settings.cycleSec() * 1000));
     }
 
     private void startPlayer() {
-        if (renderer == null) return;
+        if (result == null) return;
         pausePlayer();
         player = new TimeAnimator();
         player.setTimeListener((anim, total, delta) -> {
             if (!scrubbing) playhead = (playhead + delta / 1000f) % settings.cycleSec();
-            drawFrame();
+            requestFrame();
         });
         player.start();
         btnPlay.setText("❚❚");
@@ -458,57 +639,57 @@ public class MainActivity extends Activity {
 
     // ---------- GIF export ----------
 
+    private int[] gifSize(Result r) {
+        int l = Math.max(GIF_SIZES[sizeChips.selected], Math.max(r.gw, r.gh));
+        int[] sz = Images.fit(r.crop.getWidth(), r.crop.getHeight(), l);
+        return new int[]{Math.max(sz[0], r.gw), Math.max(sz[1], r.gh)};
+    }
+
     private void exportGif() {
-        if (renderer == null || exporting) return;
+        final Result r = result;
+        if (r == null || exporting) return;
         exporting = true;
-        btnGif.setEnabled(false);
-        btnShare.setEnabled(false);
-        final MorphRenderer r = renderer;
-        final MorphRenderer.Settings s = new MorphRenderer.Settings();
-        s.style = settings.style; s.mode = settings.mode;
-        s.morphSec = settings.morphSec; s.holdSec = settings.holdSec;
-        final int size = GIF_SIZES[sizeSpin.getSelectedItemPosition()];
-        final int fps = GIF_FPS[fpsSpin.getSelectedItemPosition()];
-        final int[] src = resultSrc;
-        status.setText("Exporting GIF…");
+        enable(btnGif, false);
+        enable(btnShare, false);
+        final MorphRenderer.Settings s = settings.copy();
+        final int[] sz = gifSize(r);
+        final int delay = GIF_DELAYS[fpsChips.selected];
+        final boolean detail = detailLook();
+        status.setText("Making GIF…");
         progress.setProgress(0);
 
-        new Thread(() -> {
+        worker("gif", () -> {
             Uri uri = null;
             String error = null;
             try {
-                byte[] srcIndex = new byte[src.length];
-                int[] pal = GifEncoder.buildPalette(src, Color.BLACK, srcIndex);
+                final int w = sz[0], h = sz[1];
+                int[] pal;
+                MorphRenderer.Texture tex;
+                if (detail) {
+                    int[] px = Images.pixels(Images.scale(r.crop, new Rect(0, 0, r.crop.getWidth(), r.crop.getHeight()), w, h));
+                    pal = GifEncoder.buildPaletteSampled(px, Color.BLACK);
+                    tex = r.renderer.photoIndexTexture(GifEncoder.quantize(px, w, h, pal, true), w, h);
+                } else {
+                    byte[] idx = new byte[r.src.length];
+                    pal = GifEncoder.buildPalette(r.src, Color.BLACK, idx);
+                    tex = r.renderer.flatIndexTexture(idx, w, h);
+                }
                 ContentValues cv = new ContentValues();
                 cv.put(MediaStore.Images.Media.DISPLAY_NAME, "obamified_" + System.currentTimeMillis() + ".gif");
                 cv.put(MediaStore.Images.Media.MIME_TYPE, "image/gif");
                 cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Obamify");
                 uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
-                if (uri == null) throw new Exception("no media store");
-                int frames = Math.max(1, Math.round(s.cycleSec() * fps));
+                if (uri == null) throw new Exception("couldn't create the file");
+                boolean ok;
                 try (OutputStream os = new BufferedOutputStream(getContentResolver().openOutputStream(uri), 1 << 16)) {
-                    GifEncoder gif = new GifEncoder(os, size, size, pal);
-                    byte[] cur = new byte[size * size];
-                    byte[] pending = null;
-                    float pendingT = -1;
-                    int pendingDelay = 0;
-                    for (int i = 0; i < frames; i++) {
-                        float t = s.progressAt(i / (float) fps);
-                        int delay = Math.round((i + 1) * 100f / fps) - Math.round(i * 100f / fps);
-                        if (pending != null && t == pendingT) { pendingDelay += delay; continue; } // merge pauses
-                        if (pending != null) gif.addFrame(pending, pendingDelay);
-                        r.renderIndexed(t, s.style, cur, size, srcIndex, (byte) 0);
-                        byte[] swap = pending == null ? new byte[size * size] : pending;
-                        pending = cur; cur = swap;
-                        pendingT = t; pendingDelay = delay;
-                        final int p = (int) ((i + 1) * 1000L / frames);
-                        ui.post(() -> progress.setProgress(p));
-                    }
-                    if (pending != null) gif.addFrame(pending, pendingDelay);
-                    gif.finish();
+                    ok = GifExporter.export(r.renderer, tex, pal, s, delay, os, 0, f -> {
+                        ui.post(() -> progress.setProgress((int) (f * 1000), true));
+                        return !destroyed;
+                    });
                 }
-            } catch (Exception e) {
-                error = e.toString();
+                if (!ok) throw new Exception("cancelled");
+            } catch (Throwable e) {
+                error = e instanceof OutOfMemoryError ? "not enough memory, try a smaller size" : e.getMessage();
                 if (uri != null) {
                     try { getContentResolver().delete(uri, null, null); } catch (Exception ignored) { }
                     uri = null;
@@ -518,17 +699,17 @@ public class MainActivity extends Activity {
             final String err = error;
             ui.post(() -> {
                 exporting = false;
-                btnGif.setEnabled(renderer != null);
+                enable(btnGif, result != null);
                 if (done != null) {
                     lastGif = done;
-                    btnShare.setEnabled(true);
-                    status.setText("GIF saved to Pictures/Obamify");
-                    toast("GIF saved");
+                    enable(btnShare, true);
+                    status.setText("GIF saved to Pictures/Obamify.");
                 } else {
                     status.setText("GIF export failed: " + err);
+                    enable(btnShare, lastGif != null);
                 }
             });
-        }, "gif").start();
+        });
     }
 
     private void shareGif() {
@@ -540,65 +721,164 @@ public class MainActivity extends Activity {
         startActivity(Intent.createChooser(i, "Share GIF"));
     }
 
+    /** Saves the finished picture at the photo's own resolution. */
     private void savePng() {
-        if (resultAssign == null) return;
-        int side = resultSide, scale = Math.max(1, 768 / side);
-        Bitmap small = Bitmap.createBitmap(Morpher.render(resultSrc, resultAssign), side, side, Bitmap.Config.ARGB_8888);
-        Bitmap big = Bitmap.createScaledBitmap(small, side * scale, side * scale, false);
-        ContentValues cv = new ContentValues();
-        cv.put(MediaStore.Images.Media.DISPLAY_NAME, "obamified_" + System.currentTimeMillis() + ".png");
-        cv.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
-        cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Obamify");
-        Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
-        if (uri == null) { toast("Save failed"); return; }
-        try (OutputStream os = getContentResolver().openOutputStream(uri)) {
-            big.compress(Bitmap.CompressFormat.PNG, 100, os);
-            toast("Saved to Pictures/Obamify");
-        } catch (Exception e) {
-            toast("Save failed");
-        }
+        final Result r = result;
+        if (r == null) return;
+        final boolean detail = detailLook();
+        enable(btnSave, false);
+        status.setText("Saving picture…");
+        worker("png", () -> {
+            String msg;
+            try {
+                int w = Math.max(r.crop.getWidth(), r.gw), h = Math.max(r.crop.getHeight(), r.gh);
+                MorphRenderer.Texture tex = detail
+                        ? r.renderer.photoTexture(Images.pixels(Images.scale(r.crop, new Rect(0, 0, r.crop.getWidth(), r.crop.getHeight()), w, h)), w, h)
+                        : r.renderer.flatTexture(r.src, w, h);
+                int[] frame = new int[w * h];
+                r.renderer.renderArgb(1f, 0, tex, frame, Color.BLACK, r.renderer.newScratch());
+                tex = null;
+                Bitmap big = Bitmap.createBitmap(frame, w, h, Bitmap.Config.ARGB_8888);
+                frame = null;
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.Images.Media.DISPLAY_NAME, "obamified_" + System.currentTimeMillis() + ".png");
+                cv.put(MediaStore.Images.Media.MIME_TYPE, "image/png");
+                cv.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Obamify");
+                Uri uri = getContentResolver().insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, cv);
+                if (uri == null) throw new Exception();
+                try (OutputStream os = getContentResolver().openOutputStream(uri)) {
+                    big.compress(Bitmap.CompressFormat.PNG, 100, os);
+                }
+                big.recycle();
+                msg = String.format("Saved %d × %d picture to Pictures/Obamify.", w, h);
+            } catch (Throwable e) {
+                msg = "Couldn't save the picture.";
+            }
+            final String m = msg;
+            ui.post(() -> { status.setText(m); enable(btnSave, result != null); });
+        });
     }
 
     // ---------- helpers ----------
+
+    private void worker(String name, Runnable r) {
+        Thread t = new Thread(r, name);
+        t.setPriority(Thread.NORM_PRIORITY - 1);
+        t.start();
+    }
+
+    /** A row of pill buttons where one is selected. Scrolls sideways if it doesn't fit. */
+    private final class Chips {
+        final HorizontalScrollView view;
+        final TextView[] items;
+        final java.util.function.IntConsumer onPick;
+        int selected;
+
+        Chips(String[] labels, int sel, java.util.function.IntConsumer onPick) {
+            this.onPick = onPick;
+            view = new HorizontalScrollView(MainActivity.this);
+            view.setHorizontalScrollBarEnabled(false);
+            view.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            LinearLayout row = new LinearLayout(MainActivity.this);
+            items = new TextView[labels.length];
+            for (int i = 0; i < labels.length; i++) {
+                final int k = i;
+                TextView t = text(labels[i], 14);
+                t.setPadding(dp(14), dp(8), dp(14), dp(8));
+                t.setOnClickListener(v -> select(k, true));
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                lp.rightMargin = dp(8);
+                row.addView(t, lp);
+                items[i] = t;
+            }
+            view.addView(row);
+            select(sel, false);
+            LinearLayout.LayoutParams lp = margins(dp(4));
+            view.setLayoutParams(lp);
+        }
+
+        void select(int i, boolean fire) {
+            if (i < 0 || i >= items.length) i = 0;
+            selected = i;
+            for (int k = 0; k < items.length; k++) {
+                boolean on = k == i;
+                items[k].setBackground(ripple(round(on ? ACCENT : 0x00000000, 18, on ? 0 : 0xFF3A3A48)));
+                items[k].setTextColor(on ? 0xFF1A1208 : 0xFFE6E6EC);
+                items[k].setTypeface(on ? Typeface.DEFAULT_BOLD : Typeface.DEFAULT);
+            }
+            if (fire) onPick.accept(i);
+        }
+    }
+
+    private LinearLayout card(LinearLayout root, String title) {
+        LinearLayout c = new LinearLayout(this);
+        c.setOrientation(LinearLayout.VERTICAL);
+        c.setBackground(round(CARD, 16, 0));
+        c.setPadding(dp(14), dp(12), dp(14), dp(14));
+        TextView t = text(title, 17);
+        t.setTypeface(Typeface.DEFAULT_BOLD);
+        c.addView(t);
+        root.addView(c, margins(dp(14)));
+        return c;
+    }
+
+    private GradientDrawable round(int color, int radiusDp, int stroke) {
+        GradientDrawable g = new GradientDrawable();
+        g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        if (stroke != 0) g.setStroke(dp(1), stroke);
+        return g;
+    }
+
+    private RippleDrawable ripple(GradientDrawable content) {
+        return new RippleDrawable(ColorStateList.valueOf(0x33FFFFFF), content, null);
+    }
 
     private TextView text(String s, int sp) {
         TextView t = new TextView(this);
         t.setText(s);
         t.setTextSize(sp);
-        t.setTextColor(Color.WHITE);
+        t.setTextColor(0xFFF2F2F5);
         return t;
     }
 
-    private TextView header(String s) {
-        TextView t = text(s, 18);
-        t.setTypeface(t.getTypeface(), Typeface.BOLD);
-        t.setPadding(0, dp(20), 0, dp(4));
+    private TextView label(String s) {
+        TextView t = text(s, 13);
+        t.setAlpha(0.7f);
+        t.setPadding(0, dp(10), 0, 0);
         return t;
     }
 
-    private Spinner spinner(String[] items, int selected) {
-        Spinner sp = new Spinner(this);
-        ArrayAdapter<String> a = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, items);
-        a.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        sp.setAdapter(a);
-        sp.setSelection(selected);
-        sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            public void onItemSelected(AdapterView<?> p, View v, int pos, long id) { onAnimSettingsChanged(); }
-            public void onNothingSelected(AdapterView<?> p) { }
-        });
-        return sp;
-    }
-
-    private Button button(String label, View.OnClickListener l) {
-        Button b = new Button(this);
-        b.setText(label);
-        b.setAllCaps(false);
+    private TextView button(String label, boolean primary, View.OnClickListener l) {
+        TextView b = text(label, 15);
+        b.setGravity(Gravity.CENTER);
+        b.setPadding(dp(16), dp(12), dp(16), dp(12));
+        b.setTypeface(Typeface.DEFAULT_BOLD);
+        b.setBackground(ripple(round(primary ? ACCENT : 0xFF2A2A34, 14, 0)));
+        if (primary) b.setTextColor(0xFF1A1208);
         b.setOnClickListener(l);
         return b;
     }
 
+    private SeekBar seek(int max, int value) {
+        SeekBar s = new SeekBar(this);
+        s.setMax(max);
+        s.setProgress(value);
+        s.setProgressTintList(ColorStateList.valueOf(ACCENT));
+        s.setThumbTintList(ColorStateList.valueOf(ACCENT));
+        s.setPadding(dp(8), dp(10), dp(8), dp(10));
+        return s;
+    }
+
     private LinearLayout.LayoutParams weight() {
         return new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+    }
+
+    private LinearLayout.LayoutParams weightGap() {
+        LinearLayout.LayoutParams lp = weight();
+        lp.rightMargin = dp(8);
+        return lp;
     }
 
     private LinearLayout.LayoutParams margins(int top) {
